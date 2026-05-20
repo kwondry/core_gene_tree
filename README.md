@@ -5,6 +5,10 @@ bacterial genome assemblies.
 
 ![Workflow DAG](workflow.png)
 
+An example core-gene tree produced by the workflow:
+
+![Example core-gene tree](example_tree.png)
+
 ## What it does
 
 1. **BUSCO** — genome completeness QC against the configured lineage

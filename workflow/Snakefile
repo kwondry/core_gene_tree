@@ -1,0 +1,455 @@
+configfile: "config/config.yaml"
+
+
+import pandas as pd
+import os
+import re
+from glob import glob
+
+samples_df = pd.read_csv(config["sample_sheet"])
+ALL_SAMPLES = samples_df["genome_id"].tolist()
+fasta_lookup = dict(zip(samples_df["genome_id"], samples_df["path_to_fasta"]))
+path_to_genome_id = {v: k for k, v in fasta_lookup.items()}
+PRIORITY_GENOMES = set(
+    samples_df.loc[samples_df["priority"].astype(str).str.lower() == "true", "genome_id"]
+)
+
+DELIMITER = "@@"
+ANI_THRESHOLD = 99.9
+BUSCO_LINEAGE = config["busco_lineage"]
+BUSCO_MIN_COMPLETE = config["busco_min_complete"]
+
+
+def get_dedup_samples(wildcards):
+    """Read representative genome IDs from the filter+dedup checkpoint."""
+    checkpoints.filter_and_deduplicate.get(**wildcards)
+    with open("results/00.filter_dedup/representatives.txt") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+rule target:
+    default_target: True
+    localrule: True
+    input:
+        "results/05.phylo_tree/core_genes.fasttree.tree",
+        "results/05.phylo_tree/core_genes.raxml.bestTree"
+
+
+# ---------- BUSCO quality assessment ----------
+
+rule run_busco:
+    input:
+        lambda wc: fasta_lookup[wc.sample]
+    output:
+        summary="results/00.busco/{sample}/short_summary.specific."
+                + BUSCO_LINEAGE + ".{sample}.txt"
+    conda:
+        "envs/busco.yaml"
+    params:
+        lineage=BUSCO_LINEAGE,
+        out_path="results/00.busco"
+    threads: 4
+    resources:
+        slurm_partition="short",
+        mem_mb=8000,
+        cpus_per_task=4,
+        runtime="2h"
+    shell:
+        """
+        busco -i {input} -o {wildcards.sample} --out_path {params.out_path} \
+            -l {params.lineage} -m genome --cpu {threads} -f \
+            --offline --download_path busco_downloads
+        """
+
+
+rule collect_busco_scores:
+    localrule: True
+    input:
+        expand("results/00.busco/{sample}/short_summary.specific."
+               + BUSCO_LINEAGE + ".{sample}.txt", sample=ALL_SAMPLES)
+    output:
+        "results/00.busco/busco_scores.tsv"
+    run:
+        rows = []
+        for summary_file in input:
+            sample = os.path.basename(os.path.dirname(summary_file))
+            with open(summary_file) as f:
+                text = f.read()
+            # Parse: C:98.5%[S:97.7%,D:0.8%],F:0.8%,M:0.7%,n:508
+            m = re.search(
+                r'C:([\d.]+)%\[S:([\d.]+)%,D:([\d.]+)%\],F:([\d.]+)%,M:([\d.]+)%,n:(\d+)',
+                text
+            )
+            if m:
+                rows.append({
+                    'genome_id': sample,
+                    'complete_pct': float(m.group(1)),
+                    'single_copy_pct': float(m.group(2)),
+                    'duplicated_pct': float(m.group(3)),
+                    'fragmented_pct': float(m.group(4)),
+                    'missing_pct': float(m.group(5)),
+                    'total_buscos': int(m.group(6)),
+                })
+
+        df = pd.DataFrame(rows)
+        df.to_csv(output[0], sep='\t', index=False)
+        print(f"Collected BUSCO scores for {len(df)} genomes")
+        passing = (df['single_copy_pct'] >= BUSCO_MIN_COMPLETE).sum()
+        print(f"  {passing}/{len(df)} pass >= {BUSCO_MIN_COMPLETE}% single-copy complete")
+
+
+# ---------- fastANI ----------
+
+rule fastani_list:
+    localrule: True
+    output:
+        "results/00.filter_dedup/genome_list.txt"
+    run:
+        with open(output[0], 'w') as f:
+            for sample in ALL_SAMPLES:
+                f.write(fasta_lookup[sample] + '\n')
+
+
+rule run_fastani:
+    input:
+        "results/00.filter_dedup/genome_list.txt"
+    output:
+        "results/00.filter_dedup/fastani_results.txt"
+    conda:
+        "envs/fastani.yaml"
+    threads: 8
+    resources:
+        slurm_partition="short",
+        mem_mb=16000,
+        cpus_per_task=8,
+        runtime="4h"
+    shell:
+        "fastANI --ql {input} --rl {input} -o {output} -t {threads} --minFraction 0.5"
+
+
+# ---------- Filter by BUSCO + deduplicate by ANI ----------
+
+checkpoint filter_and_deduplicate:
+    localrule: True
+    input:
+        busco_scores="results/00.busco/busco_scores.tsv",
+        fastani="results/00.filter_dedup/fastani_results.txt"
+    output:
+        reps="results/00.filter_dedup/representatives.txt",
+        clusters="results/00.filter_dedup/cluster_membership.tsv",
+        filtered="results/00.filter_dedup/filtered_genomes.tsv"
+    run:
+        import csv
+
+        # 1. Read BUSCO scores
+        busco = {}
+        with open(input.busco_scores) as f:
+            reader = csv.DictReader(f, delimiter='\t')
+            for row in reader:
+                busco[row['genome_id']] = float(row['single_copy_pct'])
+
+        # 2. Filter by BUSCO completeness
+        passing = {g for g, score in busco.items() if score >= BUSCO_MIN_COMPLETE}
+        failing = {g for g, score in busco.items() if score < BUSCO_MIN_COMPLETE}
+
+        print(f"BUSCO filter: {len(passing)} pass, {len(failing)} fail "
+              f"(>= {BUSCO_MIN_COMPLETE}% single-copy)")
+
+        # 3. Build ANI adjacency graph for passing genomes only
+        edges = {s: set() for s in passing}
+
+        with open(input.fastani) as f:
+            for line in f:
+                parts = line.strip().split('\t')
+                query_path, ref_path = parts[0], parts[1]
+                ani = float(parts[2])
+                qid = path_to_genome_id.get(query_path)
+                rid = path_to_genome_id.get(ref_path)
+                if (qid and rid and qid != rid
+                        and qid in passing and rid in passing
+                        and ani >= ANI_THRESHOLD):
+                    edges[qid].add(rid)
+                    edges[rid].add(qid)
+
+        # 4. Find connected components via BFS
+        visited = set()
+        clusters = []
+        for sample in sorted(passing):
+            if sample in visited:
+                continue
+            component = set()
+            queue = [sample]
+            while queue:
+                node = queue.pop()
+                if node in visited:
+                    continue
+                visited.add(node)
+                component.add(node)
+                for neighbor in edges.get(node, set()):
+                    if neighbor not in visited:
+                        queue.append(neighbor)
+            clusters.append(component)
+
+        # 5. Pick representatives per cluster:
+        #    - All priority genomes in the cluster are kept (if they pass BUSCO)
+        #    - If no priority genomes, keep the one with highest BUSCO score
+        reps = []
+        membership = []
+        for cluster in clusters:
+            priority_in_cluster = [g for g in cluster if g in PRIORITY_GENOMES]
+            if priority_in_cluster:
+                chosen = priority_in_cluster
+            else:
+                # Best by BUSCO score, alphabetical tiebreak
+                chosen = [sorted(cluster, key=lambda g: (-busco.get(g, 0), g))[0]]
+            reps.extend(chosen)
+            chosen_set = set(chosen)
+            for member in sorted(cluster):
+                rep_for = (member if member in chosen_set
+                           else sorted(chosen, key=lambda g: (-busco.get(g, 0), g))[0])
+                membership.append((member, rep_for, busco.get(member, 0)))
+
+        # 6. Write outputs
+        with open(output.reps, 'w') as f:
+            for rep in sorted(reps):
+                f.write(rep + '\n')
+
+        with open(output.clusters, 'w') as f:
+            f.write('genome_id\trepresentative\tbusco_single_copy_pct\n')
+            for gid, rep, score in sorted(membership):
+                f.write(f'{gid}\t{rep}\t{score}\n')
+
+        with open(output.filtered, 'w') as f:
+            f.write('genome_id\treason\tbusco_single_copy_pct\n')
+            for gid in sorted(failing):
+                f.write(f'{gid}\tbusco_below_{BUSCO_MIN_COMPLETE}\t{busco.get(gid, 0)}\n')
+            deduped_away = set()
+            for gid, rep, score in membership:
+                if gid != rep:
+                    deduped_away.add(gid)
+            for gid in sorted(deduped_away):
+                rep_for = [r for g, r, _ in membership if g == gid][0]
+                f.write(f'{gid}\tdedup_representative={rep_for}\t{busco.get(gid, 0)}\n')
+
+        print(f"Deduplication: {len(passing)} passing genomes -> {len(reps)} representatives "
+              f"({len(passing) - len(reps)} deduped at >= {ANI_THRESHOLD}% ANI)")
+
+
+# ---------- Gene calling with prodigal ----------
+
+rule run_prodigal:
+    input:
+        lambda wc: fasta_lookup[wc.sample]
+    output:
+        faa="results/01.prodigal/{sample}.faa",
+        ffn="results/01.prodigal/{sample}.ffn",
+        gff="results/01.prodigal/{sample}.gff"
+    conda:
+        "envs/prodigal.yaml"
+    threads: 1
+    resources:
+        slurm_partition="short",
+        mem_mb=4000,
+        cpus_per_task=1,
+        runtime="1h"
+    shell:
+        "prodigal -i {input} -a {output.faa} -d {output.ffn} -o {output.gff} -f gff -p single"
+
+
+rule prefix_headers:
+    input:
+        faa="results/01.prodigal/{sample}.faa",
+        ffn="results/01.prodigal/{sample}.ffn"
+    output:
+        faa="results/01.prodigal_prefixed/{sample}.faa",
+        ffn="results/01.prodigal_prefixed/{sample}.ffn"
+    params:
+        prefix=lambda wc: wc.sample + DELIMITER
+    localrule: True
+    shell:
+        """
+        sed 's/^>/>{params.prefix}/' {input.faa} > {output.faa}
+        sed 's/^>/>{params.prefix}/' {input.ffn} > {output.ffn}
+        """
+
+
+rule concatenate_faa:
+    localrule: True
+    input:
+        lambda wc: expand("results/01.prodigal_prefixed/{sample}.faa",
+                          sample=get_dedup_samples(wc))
+    output:
+        "temp/concatenated.faa"
+    shell:
+        "cat {input} > {output}"
+
+
+rule concatenate_ffn:
+    localrule: True
+    input:
+        lambda wc: expand("results/01.prodigal_prefixed/{sample}.ffn",
+                          sample=get_dedup_samples(wc))
+    output:
+        "temp/concatenated.ffn"
+    shell:
+        "cat {input} > {output}"
+
+
+# ---------- Core gene identification ----------
+
+rule hmmsearch_profile:
+    input:
+        fasta="temp/concatenated.faa",
+        profile=config["core_gene_hmm_path"]
+    output:
+        tblout="results/02.hmmsearch/hits.tblout"
+    log:
+        "logs/hmmsearch.log"
+    params:
+        evalue_threshold=0.00000000001,
+        extra="",
+    threads: 8
+    resources:
+        slurm_partition="short",
+        mem_mb=16000,
+        cpus_per_task=8,
+        runtime="12h"
+    wrapper:
+        "v3.0.0/bio/hmmer/hmmsearch"
+
+
+rule parse_and_filter_hits:
+    localrule: True
+    input:
+        hits=rules.hmmsearch_profile.output.tblout,
+        reps="results/00.filter_dedup/representatives.txt"
+    output:
+        parsed_hits = "results/parsed_hits.csv"
+    conda:
+        "envs/tidyverse.yaml"
+    params:
+        min_prevalence = 1,
+        genome_ids = lambda wc: get_dedup_samples(wc),
+        delimiter = DELIMITER
+    script:
+        "scripts/parse_and_filter_hits.R"
+
+
+# ---------- Alignment ----------
+
+checkpoint prepare_genes_for_alignment:
+    localrule: True
+    input:
+        parsed_hits = rules.parse_and_filter_hits.output.parsed_hits,
+        ffn = "temp/concatenated.ffn"
+    output:
+        directory("results/03.genes_for_alignment")
+    conda:
+        "envs/seqkit.yaml"
+    shell:
+        """
+        mkdir -p {output}
+
+        tail -n +2 {input.parsed_hits} | cut -d',' -f1 | sort -u > {output}/gene_list.txt
+
+        # For each unique gene, extract all corresponding sequences
+        while IFS= read -r gene; do
+            # Get all target_names for this gene (column 2)
+            tail -n +2 {input.parsed_hits} | awk -F',' -v gene="$gene" '$1 == gene {{print $2}}' > {output}/${{gene}}_ids.txt
+
+            # Extract sequences using seqkit
+            seqkit grep -f {output}/${{gene}}_ids.txt {input.ffn} > {output}/${{gene}}.fasta
+
+        done < {output}/gene_list.txt
+
+        """
+
+def get_gene_names(wildcards):
+    """Get list of genes from checkpoint output"""
+    checkpoint_output = checkpoints.prepare_genes_for_alignment.get(**wildcards).output[0]
+    gene_names = glob_wildcards(os.path.join(checkpoint_output, "{gene}.fasta")).gene
+    return expand("results/04.aligned/{gene}.aln", gene=gene_names)
+
+
+rule align_genes:
+    input:
+        "results/03.genes_for_alignment/{gene}.fasta"
+    output:
+        "results/04.aligned/{gene}.aln"
+    conda:
+        "envs/mafft.yaml"
+    threads: 4
+    resources:
+        slurm_partition="short",
+        mem_mb=4000,
+        cpus_per_task=4,
+        runtime="12h"
+    shell:
+        "mafft --auto --thread {threads} {input} > {output}"
+
+
+rule concatenate_alignments:
+    localrule: True
+    input:
+        alignments = get_gene_names
+    output:
+        "results/concatenated_alignment.fasta"
+    conda:
+        "envs/biopython.yaml"
+    params:
+        delimiter = DELIMITER
+    script:
+        "scripts/concatenate_alignments.py"
+
+
+# ---------- Phylogenetic inference ----------
+
+rule run_raxmlng:
+    input:
+        rules.concatenate_alignments.output
+    output:
+        tree = "results/05.phylo_tree/core_genes.raxml.bestTree",
+        log = "results/05.phylo_tree/core_genes.raxml.log"
+    log:
+        "logs/raxmlng.log"
+    conda:
+        "envs/raxmlng.yaml"
+    threads: 16
+    resources:
+        slurm_partition="short",
+        mem_mb=32000,
+        cpus_per_task=16,
+        runtime="12h"
+    params:
+        prefix = "results/05.phylo_tree/core_genes",
+        model = config.get('raxml_model', 'GTR+G'),
+        outgroup = f"--outgroup {config['outgroup']}" if config.get('outgroup') else ""
+    shell:
+        """
+        mkdir -p results/05.phylo_tree
+        raxml-ng --search --msa {input} --model {params.model} \
+            --prefix {params.prefix} --threads auto{{{threads}}} \
+            {params.outgroup}
+        """
+
+
+rule run_fasttree:
+    input:
+        rules.concatenate_alignments.output
+    output:
+        "results/05.phylo_tree/core_genes.fasttree.tree"
+    log:
+        "logs/fasttree.log"
+    conda:
+        "envs/fasttree.yaml"
+    threads: 1  # FastTree doesn't support multithreading
+    resources:
+        slurm_partition="short",
+        mem_mb=8000,
+        cpus_per_task=1,
+        runtime="12h"
+    shell:
+        """
+        mkdir -p results/05.phylo_tree
+        fasttree -gtr -gamma -nt {input} > {output} 2> {log}
+        """

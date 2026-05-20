@@ -1,0 +1,6 @@
+core_gene_hmm_path: "input/lactobacillaceae_odb12.hmm"
+sample_sheet: "config/test_samplesheet.csv"
+outgroup: "GCF_001436455.1"
+raxml_model: "GTR+G"
+busco_lineage: "lactobacillaceae_odb12"
+busco_min_complete: 80

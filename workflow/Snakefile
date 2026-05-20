@@ -37,9 +37,22 @@ rule target:
 
 # ---------- BUSCO quality assessment ----------
 
+rule download_busco_lineage:
+    localrule: True
+    output:
+        directory("busco_downloads/lineages/" + BUSCO_LINEAGE)
+    conda:
+        "envs/busco.yaml"
+    params:
+        lineage=BUSCO_LINEAGE
+    shell:
+        "busco --download {params.lineage}"
+
+
 rule run_busco:
     input:
-        lambda wc: fasta_lookup[wc.sample]
+        fasta=lambda wc: fasta_lookup[wc.sample],
+        lineage=rules.download_busco_lineage.output
     output:
         summary="results/00.busco/{sample}/short_summary.specific."
                 + BUSCO_LINEAGE + ".{sample}.txt"
@@ -56,7 +69,7 @@ rule run_busco:
         runtime="2h"
     shell:
         """
-        busco -i {input} -o {wildcards.sample} --out_path {params.out_path} \
+        busco -i {input.fasta} -o {wildcards.sample} --out_path {params.out_path} \
             -l {params.lineage} -m genome --cpu {threads} -f \
             --offline --download_path busco_downloads
         """

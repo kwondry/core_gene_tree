@@ -1,0 +1,8 @@
+.snakemake/
+results/
+temp/
+logs/
+slurm_logs/
+busco_downloads/
+snakemake_*.log
+input/samplesheet.csv
